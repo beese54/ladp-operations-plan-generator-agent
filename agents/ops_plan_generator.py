@@ -4,7 +4,7 @@ import logging
 import mlflow
 from mlflow.entities import SpanType
 
-from config.settings import get_settings, get_llm_client
+from config.settings import get_settings, get_llm_client, chat_completion
 from prompts.sop_walkthrough_prompt import build_sop_chain_data
 from schemas.graph_state import OrchestratorState, OperationsPlan, OpsValveAction
 
@@ -192,11 +192,8 @@ def _fmt_history(hist: dict | None) -> str:
 
 @mlflow.trace(name="llm_call", span_type=SpanType.LLM)
 def _call_llm(user_content: str, sop_text: str) -> str:
-    s = get_settings()
-    client = get_llm_client("ops_plan_generator")
-
-    response = client.chat.completions.create(
-        model=s.azure_openai_chat_deployment_name,
+    response = chat_completion(
+        "ops_plan_generator",
         messages=[
             {"role": "system", "content": f"{_SYSTEM_PROMPT}\n\n## SOP PRINCIPLES\n{sop_text}"},
             {"role": "user", "content": user_content},
