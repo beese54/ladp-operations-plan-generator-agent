@@ -1,6 +1,6 @@
 import json
 import logging
-from config.settings import get_settings, get_llm_client
+from config.settings import get_settings, get_llm_client, chat_completion
 from schemas.graph_state import OrchestratorState, SOPContext
 from tools.chroma_tools import search_sop_documents
 
@@ -52,21 +52,15 @@ def sop_agent_node(state: OrchestratorState) -> dict:
 
 def _summarise_principles(chunks: list[dict], op_type: str) -> list[str]:
     s = get_settings()
-    client = get_llm_client("sop_agent")
-    if client is None:
+    if get_llm_client("sop_agent") is None:
         return [c["text"][:200] for c in chunks[:3]]
 
     combined = "\n\n---\n\n".join(c["text"] for c in chunks)
     user_msg = f"Operation type: {op_type}\n\nSOP Excerpts:\n{combined}"
 
     try:
-        provider = s.agent_providers.get("sop_agent", "together")
-        model = (
-            s.azure_openai_chat_deployment_name if provider == "azure"
-            else s.together_model
-        )
-        response = client.chat.completions.create(
-            model=model,
+        response = chat_completion(
+            "sop_agent",
             messages=[
                 {"role": "system", "content": _SYSTEM_PROMPT},
                 {"role": "user", "content": user_msg},

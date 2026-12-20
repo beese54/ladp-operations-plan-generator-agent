@@ -13,7 +13,7 @@ from langgraph.graph import StateGraph, END, START
 from langgraph.types import Send, interrupt, Command
 from langgraph.checkpoint.sqlite import SqliteSaver
 
-from config.settings import get_settings, get_azure_openai_client, get_together_client
+from config.settings import get_settings, get_azure_openai_client, get_together_client, chat_completion
 from schemas.graph_state import OrchestratorState
 from agents.calendar_agent import calendar_agent_node, _operations_in_month, _operations_in_range
 from agents.neo4j_agent import neo4j_agent_node
@@ -51,6 +51,12 @@ Return ONLY a JSON object:
 }
 Rules:
 - SHUTDOWN/INSPECTION/MAINTENANCE: user wants to perform a network operation on a specific pipe.
+  This applies EVEN IF no date is given yet. "Can I shut down pipe_084?", "Shut down
+  pipe_033", "I need to isolate pipe_012" are ALL SHUTDOWN requests — the missing date
+  is asked for later, it does NOT make the message a general question. A message that
+  names a pipe and asks to shut down / isolate / take it out of service is SHUTDOWN,
+  not GENERAL_QUERY. The ONLY shutdown-related exception is the hypothetical supply
+  question form "if pipe X is down, would valve Y still have water" (see below).
 - SCHEDULE_QUERY: user wants to see/list/review operations already on the calendar for a month
   or date (e.g. "show me the operations plans for November 2026", "what's scheduled next
   month", "list planned jobs for Nov 2026", "any clashes in December?") — a read-only look at
@@ -285,13 +291,9 @@ def _sop_grounded_answer(user_query: str) -> tuple[str, str]:
         return _NO_SOP_MATCH_FALLBACK, ""
 
     excerpts = "\n\n---\n\n".join(c["text"] for c in chunks)
-    s = get_settings()
-    provider = s.agent_providers.get("general_response", "azure")
-    client = get_azure_openai_client() if provider == "azure" else get_together_client()
-    model = s.azure_openai_chat_deployment_name if provider == "azure" else s.together_model
     try:
-        response = client.chat.completions.create(
-            model=model,
+        response = chat_completion(
+            "general_response",
             messages=[
                 {"role": "system", "content": _SOP_GROUNDED_SYSTEM.format(excerpts=excerpts)},
                 {"role": "user", "content": user_query},
@@ -327,8 +329,6 @@ def _sop_grounded_answer(user_query: str) -> tuple[str, str]:
 # ─── Node: Intent Parser ──────────────────────────────────────────────────────
 @mlflow.trace(name="intent_parser", span_type=SpanType.AGENT)
 def intent_parser_node(state: OrchestratorState) -> dict:
-    s = get_settings()
-    client = get_azure_openai_client()
     user_query = state.get("user_query_raw", "")
     system_content = f"{_INTENT_SYSTEM}\n\nCurrent date: {datetime.now().date().isoformat()}"
 
@@ -340,8 +340,8 @@ def intent_parser_node(state: OrchestratorState) -> dict:
     msgs.append({"role": "user", "content": user_query})
 
     try:
-        response = client.chat.completions.create(
-            model=s.azure_openai_chat_deployment_name,
+        response = chat_completion(
+            "intent_parser",
             max_completion_tokens=512,
             messages=msgs,
         )
@@ -382,6 +382,29 @@ def intent_parser_node(state: OrchestratorState) -> dict:
         and state.get("operation_type") in ("SHUTDOWN", "INSPECTION", "MAINTENANCE")
     ):
         op_type = state["operation_type"]
+
+    # Deterministic safety net for the most important routing decision.
+    # An unambiguous operation command that names a pipe ("shut down pipe_084",
+    # "isolate pipe_033", "can I shut down pipe_012") MUST route to the ops flow
+    # even if the classifier (model-dependent) labelled it GENERAL_QUERY. The
+    # missing date is asked for by the clarification node — it does not make the
+    # message general. This does NOT fire on the hypothetical supply form
+    # ("if pipe X is down, would valve Y still have water") because that is
+    # intercepted earlier in invoke_graph before the parser runs.
+    if op_type in ("UNKNOWN", "GENERAL_QUERY"):
+        _q = (state.get("user_query_raw", "") or "").lower()
+        _op_verb = re.search(
+            r"\b(shut\s*down|shutdown|isolate|take\s+(?:it\s+)?out\s+of\s+service)\b", _q)
+        _op_pipe = _PIPE_ID_WORD_RE.search(_q)
+        # Exclude the supply hypothetical, which legitimately mentions a pipe +
+        # "down" but is a question about water availability, not a command.
+        _is_supply = bool(re.search(r"\b(would|will|still|have water|get water|"
+                                    r"lose water|alternate feed)\b", _q))
+        if _op_verb and _op_pipe and not _is_supply:
+            logger.info(
+                "Deterministic override: '%s' read as %s but matches an ops "
+                "command — forcing SHUTDOWN.", _q[:60], op_type)
+            op_type = "SHUTDOWN"
 
     return {
         "pipe_id": _normalize_pipe_id(parsed.get("pipe_id")) or state.get("pipe_id"),
@@ -441,21 +464,17 @@ def general_response_node(state: OrchestratorState) -> dict:
     # the model's own pretrained knowledge (see _sop_grounded_answer). Only genuine
     # meta/help questions about the assistant itself get the capability-list path.
     if _is_meta_help_question(routing_query):
-        s = get_settings()
         query_lower = user_query.lower()
         in_scope = any(topic in query_lower for topic in _IN_SCOPE_TOPICS)
 
-        provider = s.agent_providers.get("general_response", "azure")
         try:
-            client = get_azure_openai_client() if provider == "azure" else get_together_client()
-            model = s.azure_openai_chat_deployment_name if provider == "azure" else s.together_model
             msgs = [{"role": "system", "content": _GENERAL_SYSTEM}]
             if in_scope:
                 for m in state.get("messages", [])[-6:]:  # last 3 turns
                     msgs.append({"role": m.get("role", "user"), "content": m.get("content", "")})
             msgs.append({"role": "user", "content": user_query})
-            response = client.chat.completions.create(
-                model=model,
+            response = chat_completion(
+                "general_response",
                 messages=msgs,
                 max_completion_tokens=1024,
                 temperature=0.3,
